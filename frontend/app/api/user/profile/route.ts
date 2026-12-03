@@ -1,82 +1,84 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
 
-const profileSchema = z.object({
-  name: z.string().min(2, 'Name must be at least 2 characters'),
-});
+export async function GET() {
+  const session = await getSession();
+  if (!session) {
+    return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
+  }
 
-export async function PUT(req: NextRequest) {
+  const user = await prisma.user.findUnique({
+    where: { id: session.id },
+    select: {
+      id: true,
+      name: true,
+      email: true,
+      role: true,
+      status: true,
+      emailVerified: true,
+      createdAt: true,
+      _count: { select: { comparisons: true } },
+    },
+  });
+
+  if (!user) {
+    return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
+  }
+
+  return NextResponse.json({ success: true, user });
+}
+
+async function handleProfileUpdate(req: NextRequest) {
   try {
-    const supabase = await createClient();
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-
-    if (authError || !user) {
-      return NextResponse.json(
-        { success: false, message: 'Authentication required' },
-        { status: 401 }
-      );
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const result = profileSchema.safeParse(body);
+    const { name } = await req.json();
 
-    if (!result.success) {
+    if (!name || typeof name !== 'string' || name.trim().length < 2) {
       return NextResponse.json(
-        { success: false, message: result.error.errors[0].message },
+        { success: false, message: 'Name must be at least 2 characters.' },
         { status: 400 }
       );
     }
 
-    const { name } = result.data;
-
-    // Update Supabase profiles table
-    const { error: profileError } = await supabase
-      .from('profiles')
-      .update({ full_name: name.trim() })
-      .eq('id', user.id);
-
-    if (profileError) {
-      return NextResponse.json(
-        { success: false, message: profileError.message },
-        { status: 500 }
-      );
-    }
-
-    // Also update Supabase Auth user metadata
-    await supabase.auth.updateUser({
-      data: { full_name: name.trim() },
+    const updated = await prisma.user.update({
+      where: { id: session.id },
+      data: { name: name.trim() },
+      select: { id: true, name: true, email: true, role: true },
     });
 
-    // Audit log
     try {
-      const adminClient = createAdminClient();
-      await adminClient.from('audit_logs').insert({
-        actor_id: user.id,
-        action: 'PROFILE_UPDATED',
-        event_type: 'AUTH',
-        severity: 'INFO',
-        metadata: { new_name: name.trim() },
+      await prisma.auditLog.create({
+        data: {
+          userId: session.id,
+          action: 'USER_PROFILE_UPDATED',
+          eventType: 'AUTH',
+          details: JSON.stringify({ updatedName: updated.name }),
+        },
       });
-    } catch (e) {
-      // non-blocking
+    } catch {
+      // Non-blocking
     }
 
     return NextResponse.json({
       success: true,
-      message: 'Profile name updated successfully.',
-      user: {
-        id: user.id,
-        email: user.email,
-        name: name.trim(),
-      },
+      message: 'Your personal details have been updated.',
+      user: updated,
     });
-  } catch (err: any) {
-    console.error('Update profile API error:', err);
-    return NextResponse.json(
-      { success: false, message: 'Internal Server Error' },
-      { status: 500 }
-    );
+  } catch (error) {
+    console.error('Profile update error:', error);
+    return NextResponse.json({ success: false, message: 'Failed to update profile' }, { status: 500 });
   }
+}
+
+export async function PATCH(req: NextRequest) {
+  return handleProfileUpdate(req);
+}
+
+export async function PUT(req: NextRequest) {
+  return handleProfileUpdate(req);
 }

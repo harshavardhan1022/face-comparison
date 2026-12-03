@@ -34,12 +34,18 @@ export async function GET() {
     // Node.js process memory
     const procMem = process.memoryUsage();
 
+    const aiServiceUrl = (
+      process.env.AI_SERVICE_INTERNAL_URL ||
+      process.env.AI_SERVICE_URL ||
+      'http://127.0.0.1:8000'
+    ).replace(/\/$/, '');
+
     // Query AI service health
     let aiServiceStatus = 'OFFLINE';
     let aiEngine = 'Unavailable';
     let aiQueue = { active_workers: 0, queue_depth: 0, pending: 0 };
     try {
-      const aiRes = await fetch('http://127.0.0.1:8000/api/v1/health', {
+      const aiRes = await fetch(`${aiServiceUrl}/api/v1/health`, {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
       });

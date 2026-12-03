@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { verifyPassword, signToken, setAuthCookie } from '@/lib/auth';
 
 const loginSchema = z.object({
   email: z.string().email('Please provide a valid email address'),
@@ -22,131 +22,104 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { email, password, isAdminPortal } = result.data;
+    const { email, password, rememberMe, isAdminPortal } = result.data;
     const cleanEmail = email.trim().toLowerCase();
 
-    // Check configuration upfront
-    if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) {
-      console.error('[Supabase Auth] Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY');
-      return NextResponse.json(
-        {
-          success: false,
-          message: 'Authentication service configuration is missing. Please verify Supabase environment variables.',
-        },
-        { status: 500 }
-      );
-    }
-
-    let supabase;
-    try {
-      supabase = await createClient();
-    } catch (clientErr: any) {
-      console.error('[Supabase Auth] Client creation error:', clientErr.message);
-      return NextResponse.json(
-        { success: false, message: clientErr.message || 'Unable to connect to authentication service.' },
-        { status: 500 }
-      );
-    }
-
-    // Authenticate with Supabase Auth
-    const { data: authData, error: authError } = await supabase.auth.signInWithPassword({
-      email: cleanEmail,
-      password,
+    const user = await prisma.user.findUnique({
+      where: { email: cleanEmail },
     });
 
-    if (authError || !authData.user) {
-      let friendlyMessage = 'Invalid email or password combination.';
-      if (authError) {
-        if (authError.message.toLowerCase().includes('email not confirmed')) {
-          friendlyMessage = 'Please verify your email address before logging in.';
-        } else if (authError.message.toLowerCase().includes('invalid login credentials')) {
-          friendlyMessage = 'Invalid email or password combination.';
-        } else if (authError.message.toLowerCase().includes('rate limit')) {
-          friendlyMessage = 'Too many failed login attempts. Please wait a few moments and try again.';
-        } else {
-          friendlyMessage = authError.message;
-        }
-      }
-
+    if (!user) {
       return NextResponse.json(
-        { success: false, message: friendlyMessage },
+        { success: false, message: 'Invalid email or password combination.' },
         { status: 401 }
       );
     }
 
-    const userId = authData.user.id;
-
-    // Fetch user profile and roles from Supabase database
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', userId)
-      .maybeSingle();
-
-    if (profile && profile.status === 'suspended') {
-      await supabase.auth.signOut();
+    if (user.status !== 'ACTIVE') {
       return NextResponse.json(
         { success: false, message: 'Your account has been suspended. Please contact an administrator.' },
         { status: 403 }
       );
     }
 
-    // Check user roles
-    const { data: roleRow } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', userId)
-      .maybeSingle();
-
-    const role = roleRow?.role || 'user';
+    const passwordValid = await verifyPassword(password, user.passwordHash);
+    if (!passwordValid) {
+      return NextResponse.json(
+        { success: false, message: 'Invalid email or password combination.' },
+        { status: 401 }
+      );
+    }
 
     // Role check for admin login route
-    if (isAdminPortal && role !== 'admin' && role !== 'super_admin') {
-      await supabase.auth.signOut();
+    if (isAdminPortal && user.role !== 'ADMIN' && user.role !== 'SUPER_ADMIN') {
       return NextResponse.json(
         { success: false, message: 'Access denied: You do not have administrative privileges.' },
         { status: 403 }
       );
     }
 
-    // Log login audit event using admin client (graceful fallback)
+    // Update lastLoginAt
     try {
-      if (process.env.SUPABASE_SECRET_KEY) {
-        const adminClient = createAdminClient();
-        await adminClient.from('audit_logs').insert({
-          actor_id: userId,
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { lastLoginAt: new Date() },
+      });
+    } catch {
+      // Non-blocking
+    }
+
+    // Generate JWT and set HTTP-only cookie
+    const token = signToken(
+      {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role as 'USER' | 'ADMIN' | 'SUPER_ADMIN',
+      },
+      rememberMe ? '30d' : '1d'
+    );
+
+    await setAuthCookie(token, rememberMe);
+
+    // Record Audit Log
+    try {
+      await prisma.auditLog.create({
+        data: {
+          userId: user.id,
           action: isAdminPortal ? 'ADMIN_LOGIN' : 'USER_LOGIN',
-          event_type: 'AUTH',
+          eventType: 'AUTH',
           severity: 'INFO',
-          ip_address: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
-          user_agent: req.headers.get('user-agent') || 'Browser',
-          metadata: {
-            email: cleanEmail,
-            role,
+          status: 'SUCCESS',
+          ipAddress: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
+          userAgent: req.headers.get('user-agent') || 'Browser',
+          details: JSON.stringify({
+            email: user.email,
+            role: user.role,
             portal: isAdminPortal ? 'admin' : 'user',
-          },
-        });
-      }
+          }),
+        },
+      });
     } catch (auditErr) {
-      console.warn('[Supabase Auth] Non-fatal audit log notice:', auditErr);
+      console.warn('[Auth] Non-fatal audit log notice:', auditErr);
     }
 
     return NextResponse.json({
       success: true,
       message: 'Login successful.',
       user: {
-        id: userId,
-        email: cleanEmail,
-        name: profile?.full_name || authData.user.user_metadata?.full_name || cleanEmail.split('@')[0],
-        role: role.toUpperCase(),
-        status: (profile?.status || 'active').toUpperCase(),
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        role: user.role,
+        status: user.status,
       },
       redirectTo: isAdminPortal ? '/admin/dashboard' : '/dashboard',
     });
-  } catch (err: any) {
-    console.error('Supabase Login API Error:', err);
+  } catch (error: any) {
+    console.error('Login API Error:', error);
     return NextResponse.json(
-      { success: false, message: err.message || 'An unexpected authentication error occurred.' },
+      { success: false, message: 'An internal server error occurred during login.' },
       { status: 500 }
     );
   }

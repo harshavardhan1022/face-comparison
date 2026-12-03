@@ -1,20 +1,22 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { hashPassword, signToken, setAuthCookie } from '@/lib/auth';
 
-const registerSchema = z.object({
-  name: z.string().min(2, 'Full name must be at least 2 characters'),
-  email: z.string().email('Please enter a valid email address'),
-  password: z.string().min(8, 'Password must be at least 8 characters'),
-  confirmPassword: z.string(),
-  termsAccepted: z.boolean().refine((val) => val === true, {
-    message: 'You must accept the terms of service and biometric privacy policy',
-  }),
-}).refine((data) => data.password === data.confirmPassword, {
-  message: 'Passwords do not match',
-  path: ['confirmPassword'],
-});
+const registerSchema = z
+  .object({
+    name: z.string().min(2, 'Full name must be at least 2 characters'),
+    email: z.string().email('Please enter a valid email address'),
+    password: z.string().min(8, 'Password must be at least 8 characters'),
+    confirmPassword: z.string(),
+    termsAccepted: z.boolean().refine((val) => val === true, {
+      message: 'You must accept the terms of service and biometric privacy policy',
+    }),
+  })
+  .refine((data) => data.password === data.confirmPassword, {
+    message: 'Passwords do not match',
+    path: ['confirmPassword'],
+  });
 
 export async function POST(req: NextRequest) {
   try {
@@ -31,116 +33,75 @@ export async function POST(req: NextRequest) {
     const { name, email, password } = result.data;
     const cleanEmail = email.trim().toLowerCase();
 
-    // Check configuration upfront
-    if (!process.env.NEXT_PUBLIC_SUPABASE_URL || !process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY) {
-      console.error('[Supabase Auth] Missing NEXT_PUBLIC_SUPABASE_URL or NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY');
-      return NextResponse.json(
-        {
-          success: false,
-          message: 'Authentication service configuration is missing. Please verify Supabase environment variables.',
-        },
-        { status: 500 }
-      );
-    }
-
-    let supabase;
-    try {
-      supabase = await createClient();
-    } catch (clientErr: any) {
-      return NextResponse.json(
-        { success: false, message: clientErr.message || 'Unable to connect to authentication service.' },
-        { status: 500 }
-      );
-    }
-
-    // 1. Sign up through Supabase Auth
-    const { data: authData, error: authError } = await supabase.auth.signUp({
-      email: cleanEmail,
-      password,
-      options: {
-        data: {
-          full_name: name.trim(),
-        },
-      },
+    const existing = await prisma.user.findUnique({
+      where: { email: cleanEmail },
     });
 
-    if (authError) {
-      let friendlyMessage = authError.message;
-      if (
-        authError.message.toLowerCase().includes('email rate limit') ||
-        authError.message.toLowerCase().includes('rate limit exceeded') ||
-        authError.message.toLowerCase().includes('too many requests')
-      ) {
-        friendlyMessage =
-          'Too many sign-up attempts from this device. Please wait a few minutes and try again, or contact support.';
-      } else if (authError.message.toLowerCase().includes('user already registered') || authError.message.toLowerCase().includes('already registered')) {
-        friendlyMessage = 'An account with this email address already exists. Please log in instead.';
-      }
+    if (existing) {
       return NextResponse.json(
-        { success: false, message: friendlyMessage },
-        { status: 400 }
+        { success: false, message: 'An account with this email address already exists. Please log in instead.' },
+        { status: 409 }
       );
     }
 
-    if (!authData.user) {
-      return NextResponse.json(
-        { success: false, message: 'Registration could not be completed. Please try again.' },
-        { status: 500 }
-      );
-    }
+    const passwordHash = await hashPassword(password);
 
-    const userId = authData.user.id;
-
-    // 2. Ensure profile and default 'user' role exist via admin client
-    try {
-      if (process.env.SUPABASE_SECRET_KEY) {
-        const adminClient = createAdminClient();
-        await adminClient.from('profiles').upsert({
-          id: userId,
-          full_name: name.trim(),
-          status: 'active',
-        });
-
-        await adminClient.from('user_roles').upsert({
-          user_id: userId,
-          role: 'user',
-        });
-
-        await adminClient.from('audit_logs').insert({
-          actor_id: userId,
-          action: 'USER_REGISTRATION',
-          event_type: 'AUTH',
-          severity: 'INFO',
-          ip_address: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
-          user_agent: req.headers.get('user-agent') || 'Browser',
-          metadata: {
-            email: cleanEmail,
-            name: name.trim(),
-          },
-        });
-      }
-    } catch (dbErr) {
-      console.warn('[Supabase Auth] Profile/role sync notice:', dbErr);
-    }
-
-    return NextResponse.json({
-      success: true,
-      message: authData.user?.email_confirmed_at
-        ? 'Account created successfully! You may now sign in.'
-        : 'Account created! You can sign in now. If you need to verify your email, check your inbox (it may take a few minutes).',
-      user: {
-        id: userId,
-        email: cleanEmail,
+    const newUser = await prisma.user.create({
+      data: {
         name: name.trim(),
+        email: cleanEmail,
+        passwordHash,
         role: 'USER',
         status: 'ACTIVE',
+        emailVerified: true,
       },
-      redirectTo: '/dashboard',
     });
-  } catch (err: any) {
-    console.error('Supabase Registration API Error:', err);
+
+    const token = signToken({
+      id: newUser.id,
+      email: newUser.email,
+      name: newUser.name,
+      role: 'USER',
+    });
+
+    await setAuthCookie(token, true);
+
+    try {
+      await prisma.auditLog.create({
+        data: {
+          userId: newUser.id,
+          action: 'USER_REGISTRATION',
+          eventType: 'AUTH',
+          severity: 'INFO',
+          status: 'SUCCESS',
+          ipAddress: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
+          userAgent: req.headers.get('user-agent') || 'Browser',
+          details: JSON.stringify({ email: newUser.email, name: newUser.name }),
+        },
+      });
+    } catch (auditErr) {
+      console.warn('[Auth] Registration audit log notice:', auditErr);
+    }
+
     return NextResponse.json(
-      { success: false, message: err.message || 'An unexpected error occurred during registration.' },
+      {
+        success: true,
+        message: 'Account created successfully! You may now sign in.',
+        user: {
+          id: newUser.id,
+          email: newUser.email,
+          name: newUser.name,
+          role: newUser.role,
+          status: newUser.status,
+        },
+        redirectTo: '/dashboard',
+      },
+      { status: 201 }
+    );
+  } catch (error: any) {
+    console.error('Registration API Error:', error);
+    return NextResponse.json(
+      { success: false, message: 'An unexpected error occurred during registration.' },
       { status: 500 }
     );
   }

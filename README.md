@@ -1,4 +1,3 @@
-<<<<<<< HEAD
 # AI Facial Similarity Analyzer — Production-Ready SaaS Application (v2.0.0)
 
 [![Next.js 15](https://img.shields.io/badge/Next.js-15.5-black?logo=next.js)](https://nextjs.org/)
@@ -137,7 +136,7 @@ For immediate testing, the database comes pre-seeded with:
 
 ### 2. AI Inference Microservice
 ```powershell
-cd ai-service
+cd backend
 pip install -r requirements.txt
 python -m pytest tests -v
 python app/main.py
@@ -164,7 +163,3 @@ python scripts/concurrency_test.py
 
 ## 📜 Biometric Disclaimer
 The Facial Similarity Analyzer generates estimated mathematical similarity indices between facial representations. Biometric similarity does not establish legal identity. Results are subject to photographic variation, lighting, and pose constraints.
-=======
-# face-comparison
-Similarity between two faces
->>>>>>> 8dbf2253ced2afd5f4d8db6062ba0258092f270e

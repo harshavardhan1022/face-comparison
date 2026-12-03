@@ -1,48 +1,45 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase/server';
+import { NextResponse } from 'next/server';
+import prisma from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
 
-export async function GET(req: NextRequest) {
+export async function GET() {
   try {
-    const supabase = await createClient();
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-
-    if (authError || !user) {
+    const session = await getSession();
+    if (!session) {
       return NextResponse.json(
-        { success: false, message: 'Unauthenticated' },
+        { authenticated: false, success: false, user: null, message: 'Unauthenticated' },
         { status: 401 }
       );
     }
 
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', user.id)
-      .maybeSingle();
-
-    const { data: roleRow } = await supabase
-      .from('user_roles')
-      .select('role')
-      .eq('user_id', user.id)
-      .maybeSingle();
-
-    const role = roleRow?.role || 'user';
-
-    return NextResponse.json({
-      success: true,
-      user: {
-        id: user.id,
-        email: user.email,
-        name: profile?.full_name || user.user_metadata?.full_name || user.email?.split('@')[0],
-        avatarPath: profile?.avatar_path || null,
-        role: role.toUpperCase(),
-        status: (profile?.status || 'active').toUpperCase(),
-        createdAt: profile?.created_at || user.created_at,
+    const user = await prisma.user.findUnique({
+      where: { id: session.id },
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        status: true,
+        createdAt: true,
       },
     });
-  } catch (err: any) {
-    console.error('Supabase /me API Error:', err);
+
+    if (!user || user.status !== 'ACTIVE') {
+      return NextResponse.json(
+        { authenticated: false, success: false, user: null, message: 'Unauthenticated' },
+        { status: 401 }
+      );
+    }
+
+    return NextResponse.json({
+      authenticated: true,
+      success: true,
+      user,
+    });
+  } catch (error: any) {
+    console.error('Auth /me API Error:', error);
     return NextResponse.json(
-      { success: false, message: 'Internal Server Error' },
+      { authenticated: false, success: false, message: 'Internal Server Error' },
       { status: 500 }
     );
   }

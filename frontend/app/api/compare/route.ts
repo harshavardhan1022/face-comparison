@@ -1,24 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { getSession } from '@/lib/auth';
 
-// Production: set AI_SERVICE_URL in Netlify env vars to your Render URL
-// e.g. AI_SERVICE_URL=https://ai-face-similarity-backend.onrender.com
 const AI_SERVICE_URL = (
   process.env.AI_SERVICE_INTERNAL_URL ||
   process.env.AI_SERVICE_URL ||
   'http://127.0.0.1:8000'
-).replace(/\/$/, ''); // strip trailing slash
+).replace(/\/$/, '');
 
-// 30-second timeout — Render free tier can be slow on cold start
 const AI_TIMEOUT_MS = 30_000;
 
 export async function POST(req: NextRequest) {
   try {
-    const supabase = await createClient();
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-
-    if (authError || !user) {
+    const session = await getSession();
+    if (!session) {
       return NextResponse.json(
         { success: false, message: 'Authentication required to run facial comparisons.' },
         { status: 401 }
@@ -38,7 +33,6 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // Forward to Python AI microservice
     const aiFormData = new FormData();
     aiFormData.append('image1', image1, image1.name || 'photo1.jpg');
     aiFormData.append('image2', image2, image2.name || 'photo2.jpg');
@@ -46,7 +40,7 @@ export async function POST(req: NextRequest) {
       aiFormData.append('bypass_ai_screen', 'true');
     }
 
-    let aiResponse;
+    let aiResponse: Response;
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
@@ -63,189 +57,170 @@ export async function POST(req: NextRequest) {
         {
           success: false,
           message: isTimeout
-            ? 'The AI inference service timed out (30s). The service may be starting up — please wait 30 seconds and try again.'
-            : 'The AI inference microservice is currently unreachable. Please check the AI_SERVICE_URL environment variable and ensure the backend is deployed.',
+            ? 'The AI inference service timed out (30s). Please wait a moment and try again.'
+            : 'The AI inference microservice is currently unreachable. Please ensure the Python service is running on port 8000.',
         },
         { status: 503 }
       );
     }
 
-    const aiResult = await aiResponse.json();
+    const aiData = await aiResponse.json();
 
     if (!aiResponse.ok) {
-      // Normalize error payload from FastAPI: FastAPI puts custom details inside "detail" object
-      const errorPayload = aiResult?.detail || aiResult || {};
-      const errorCode = errorPayload.code || aiResult.code || 'INFERENCE_ERROR';
-      const errorMessage = errorPayload.message || aiResult.message || 'Facial comparison inference failed.';
+      const detail = aiData?.detail || aiData || {};
+      const errorCode = detail.code || aiData?.code || 'INFERENCE_ERROR';
+      const errorMessage = detail.message || aiData?.message || 'AI inference failed to process photographs.';
 
-      // Handle AI-Generated synthetic image detection (HTTP 422)
-      if (
-        errorCode === 'AI_GENERATED_IMAGE_DETECTED' ||
-        errorCode === 'AI_GENERATED_DETECTED'
-      ) {
+      if (errorCode === 'AI_GENERATED_IMAGE_DETECTED' || errorCode === 'AI_GENERATED_DETECTED') {
+        try {
+          await prisma.auditLog.create({
+            data: {
+              userId: session.id,
+              action: 'AI_DETECTION_FLAG',
+              eventType: 'INFERENCE',
+              severity: 'WARNING',
+              status: 'FAILURE',
+              ipAddress: req.headers.get('x-forwarded-for') || '127.0.0.1',
+              userAgent: req.headers.get('user-agent') || 'Unknown',
+              details: JSON.stringify({
+                flaggedSlot: detail.flagged_slot || 'IMAGE_1',
+                confidence: detail.confidence,
+                note: detail.details,
+              }),
+            },
+          });
+        } catch {
+          // Non-blocking
+        }
+
         return NextResponse.json(
           {
             success: false,
-            code: 'AI_GENERATED_DETECTED',
-            flaggedImage: errorPayload.flagged_slot || errorPayload.flagged_image || 'image1',
-            message: errorMessage || 'AI-generated content identified in uploaded photograph.',
-            details: errorPayload.details || null,
+            code: 'AI_GENERATED_IMAGE_DETECTED',
+            message: errorMessage,
+            flaggedSlot: detail.flagged_slot || 'IMAGE_1',
+            confidence: detail.confidence,
+            details: detail.details,
           },
           { status: 422 }
         );
       }
 
-      // Handle Face Detection failure (e.g. NO_FACE_DETECTED, BLURRY, MULTIPLE_FACES)
       return NextResponse.json(
-        {
-          success: false,
-          code: errorCode,
-          message: errorMessage,
-        },
-        { status: aiResponse.status }
+        { success: false, message: errorMessage, code: errorCode },
+        { status: aiResponse.status || 422 }
       );
     }
 
-    // 1. Insert comparison record into Supabase PostgreSQL
-    const { data: comparison, error: compInsertError } = await supabase
-      .from('comparisons')
-      .insert({
-        user_id: user.id,
-        similarity_score: aiResult.similarity_score,
-        raw_cosine_score: aiResult.raw_cosine_score ?? null,
-        similarity_category: aiResult.similarity_category,
-        model_version: aiResult.model_version || 'ArcFace-SFace-r100-v2.4',
-        processing_status: 'completed',
-        image_retention_consent: consentGiven,
-        image_quality_status: `${aiResult.image1?.quality?.sharpness > 50 ? 'Optimal' : 'Acceptable'} / ${aiResult.image2?.quality?.sharpness > 50 ? 'Optimal' : 'Acceptable'}`,
-        metadata: {
-          landmarks: {
-            image1: aiResult.image1?.landmarks,
-            image2: aiResult.image2?.landmarks,
-          },
-          bounding_boxes: {
-            image1: aiResult.image1?.bounding_box,
-            image2: aiResult.image2?.bounding_box,
-          },
-          inference_time_ms: aiResult.inference_time_ms,
-          explanation: aiResult.explanation,
-        },
-      })
-      .select()
-      .single();
+    const q1 = aiData.image1_analysis?.quality?.quality_label || 'Good';
+    const q2 = aiData.image2_analysis?.quality?.quality_label || 'Good';
+    const compositeQuality = `${q1} / ${q2}`;
 
-    if (compInsertError || !comparison) {
-      console.warn('[Supabase Notice] Direct database insert failed or schema table not present:', compInsertError);
+    let photo1DataUrl: string | null = null;
+    let photo2DataUrl: string | null = null;
+
+    if (consentGiven) {
+      const buffer1 = Buffer.from(await image1.arrayBuffer());
+      const buffer2 = Buffer.from(await image2.arrayBuffer());
+      photo1DataUrl = `data:${image1.type || 'image/jpeg'};base64,${buffer1.toString('base64')}`;
+      photo2DataUrl = `data:${image2.type || 'image/jpeg'};base64,${buffer2.toString('base64')}`;
     }
 
-    // 2. Private Supabase Storage Upload (When user explicitly consented)
-    let photo1SignedUrl: string | null = null;
-    let photo2SignedUrl: string | null = null;
+    const comparisonRecord = await prisma.comparison.create({
+      data: {
+        userId: session.id,
+        similarityScore: aiData.similarity_score,
+        rawCosineScore: aiData.raw_cosine_similarity,
+        similarityCategory: aiData.similarity_category,
+        modelVersion: aiData.model_version,
+        imageQuality: compositeQuality,
+        processingStatus: 'COMPLETED',
+        consentGiven,
+        hasRetainedImages: consentGiven,
+        aiDetectionStatus: 'AUTHENTIC',
+        metadataJson: JSON.stringify({
+          image1_analysis: aiData.image1_analysis,
+          image2_analysis: aiData.image2_analysis,
+          inference_time_ms: aiData.inference_time_ms,
+          calibrated_explanation: aiData.calibrated_explanation,
+        }),
+      },
+    });
 
-    if (consentGiven && comparison && process.env.SUPABASE_SECRET_KEY) {
-      try {
-        const adminClient = createAdminClient();
-        const buffer1 = Buffer.from(await image1.arrayBuffer());
-        const buffer2 = Buffer.from(await image2.arrayBuffer());
-
-        const path1 = `${user.id}/${comparison.id}/image-1.jpg`;
-        const path2 = `${user.id}/${comparison.id}/image-2.jpg`;
-
-        // Upload directly to private bucket: 'face-comparison-private'
-        await adminClient.storage
-          .from('face-comparison-private')
-          .upload(path1, buffer1, { contentType: image1.type || 'image/jpeg', upsert: true });
-
-        await adminClient.storage
-          .from('face-comparison-private')
-          .upload(path2, buffer2, { contentType: image2.type || 'image/jpeg', upsert: true });
-
-        // Record in comparison_images table
-        await supabase.from('comparison_images').insert([
+    if (consentGiven && photo1DataUrl && photo2DataUrl) {
+      await prisma.comparisonImage.createMany({
+        data: [
           {
-            comparison_id: comparison.id,
-            user_id: user.id,
-            image_slot: 'image_1',
-            storage_path: path1,
-            retention_status: true,
+            comparisonId: comparisonRecord.id,
+            userId: session.id,
+            slot: 'IMAGE_1',
+            storageKey: photo1DataUrl,
+            mimeType: image1.type || 'image/jpeg',
           },
           {
-            comparison_id: comparison.id,
-            user_id: user.id,
-            image_slot: 'image_2',
-            storage_path: path2,
-            retention_status: true,
+            comparisonId: comparisonRecord.id,
+            userId: session.id,
+            slot: 'IMAGE_2',
+            storageKey: photo2DataUrl,
+            mimeType: image2.type || 'image/jpeg',
           },
-        ]);
-
-        // Generate short-lived signed URLs (1 hour) for immediate UI display
-        const { data: signed1 } = await adminClient.storage
-          .from('face-comparison-private')
-          .createSignedUrl(path1, 3600);
-
-        const { data: signed2 } = await adminClient.storage
-          .from('face-comparison-private')
-          .createSignedUrl(path2, 3600);
-
-        photo1SignedUrl = signed1?.signedUrl || null;
-        photo2SignedUrl = signed2?.signedUrl || null;
-      } catch (storageErr) {
-        console.warn('Supabase Storage retention upload notice:', storageErr);
-      }
+        ],
+      });
     }
 
-    // 3. Log Audit Trail
     try {
-      if (process.env.SUPABASE_SECRET_KEY) {
-        const adminClient = createAdminClient();
-        await adminClient.from('audit_logs').insert({
-          actor_id: user.id,
-          action: 'FACE_COMPARISON_EXECUTED',
-          event_type: 'INFERENCE',
+      await prisma.auditLog.create({
+        data: {
+          userId: session.id,
+          action: 'FACE_COMPARISON',
+          eventType: 'INFERENCE',
           severity: 'INFO',
-          target_reference: comparison?.id || 'direct_comparison',
-          metadata: {
-            similarity_score: aiResult.similarity_score,
-            similarity_category: aiResult.similarity_category,
-            consent_given: consentGiven,
-          },
-        });
-      }
-    } catch {
-      // non-blocking
+          status: 'SUCCESS',
+          ipAddress: req.headers.get('x-forwarded-for') || '127.0.0.1',
+          userAgent: req.headers.get('user-agent') || 'Unknown',
+          details: JSON.stringify({
+            comparisonId: comparisonRecord.id,
+            score: aiData.similarity_score,
+            category: aiData.similarity_category,
+            retained: consentGiven,
+            latency_ms: aiData.inference_time_ms,
+          }),
+        },
+      });
+    } catch (auditErr) {
+      console.warn('Failed to record comparison audit log:', auditErr);
     }
 
     const payload = {
-      success: true,
-      comparisonId: comparison?.id || 'comp_' + Date.now(),
-      similarityScore: aiResult.similarity_score,
-      similarity_score: aiResult.similarity_score,
-      rawCosineScore: aiResult.raw_cosine_score,
-      raw_cosine_similarity: aiResult.raw_cosine_score,
-      similarityCategory: aiResult.similarity_category,
-      similarity_category: aiResult.similarity_category,
-      modelVersion: aiResult.model_version,
-      model_version: aiResult.model_version,
-      imageQuality: comparison?.image_quality_status || 'Optimal / Optimal',
-      explanation: aiResult.explanation,
-      calibrated_explanation: aiResult.explanation,
-      inferenceTimeMs: aiResult.inference_time_ms,
-      inference_time_ms: aiResult.inference_time_ms,
-      hasRetainedImages: consentGiven && Boolean(photo1SignedUrl || photo2SignedUrl),
-      photo1Url: photo1SignedUrl,
-      photo2Url: photo2SignedUrl,
-      image1_analysis: aiResult.image1_analysis || { quality: { quality_label: 'Optimal', overall_quality_score: 95 } },
-      image2_analysis: aiResult.image2_analysis || { quality: { quality_label: 'Optimal', overall_quality_score: 95 } },
+      ...aiData,
+      id: comparisonRecord.id,
+      comparisonId: comparisonRecord.id,
+      similarityScore: aiData.similarity_score,
+      rawCosineScore: aiData.raw_cosine_similarity,
+      similarityCategory: aiData.similarity_category,
+      modelVersion: aiData.model_version,
+      imageQuality: compositeQuality,
+      explanation: aiData.calibrated_explanation,
+      inferenceTimeMs: aiData.inference_time_ms,
+      createdAt: comparisonRecord.createdAt,
+      consentGiven,
+      hasRetainedImages: consentGiven,
+      photo1Url: consentGiven ? photo1DataUrl : null,
+      photo2Url: consentGiven ? photo2DataUrl : null,
+      photo1DataUrl: consentGiven ? photo1DataUrl : null,
+      photo2DataUrl: consentGiven ? photo2DataUrl : null,
     };
 
     return NextResponse.json({
+      success: true,
+      comparisonId: comparisonRecord.id,
       ...payload,
       data: payload,
     });
-  } catch (err: any) {
-    console.error('Compare route handler error:', err);
+  } catch (error: any) {
+    console.error('Comparison API error:', error);
     return NextResponse.json(
-      { success: false, message: 'An unexpected internal error occurred during comparison.' },
+      { success: false, message: `An unexpected server error occurred: ${error.message}` },
       { status: 500 }
     );
   }

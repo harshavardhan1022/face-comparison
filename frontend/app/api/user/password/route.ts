@@ -1,91 +1,91 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { getSession, verifyPassword, hashPassword, signToken, setAuthCookie } from '@/lib/auth';
 
-const passwordSchema = z.object({
-  currentPassword: z.string().min(1, 'Current password is required'),
-  newPassword: z.string().min(8, 'New password must be at least 8 characters'),
-  confirmPassword: z.string(),
-}).refine((data) => data.newPassword === data.confirmPassword, {
-  message: 'New passwords do not match',
-  path: ['confirmPassword'],
-});
-
-export async function PUT(req: NextRequest) {
+async function handlePasswordUpdate(req: NextRequest) {
   try {
-    const supabase = await createClient();
-    const { data: { user }, error: authError } = await supabase.auth.getUser();
-
-    if (authError || !user || !user.email) {
-      return NextResponse.json(
-        { success: false, message: 'Authentication required' },
-        { status: 401 }
-      );
+    const session = await getSession();
+    if (!session) {
+      return NextResponse.json({ success: false, message: 'Unauthorized' }, { status: 401 });
     }
 
-    const body = await req.json();
-    const result = passwordSchema.safeParse(body);
+    const { currentPassword, newPassword, confirmPassword } = await req.json();
 
-    if (!result.success) {
+    if (!currentPassword || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
       return NextResponse.json(
-        { success: false, message: result.error.errors[0].message },
+        { success: false, message: 'New password must be at least 8 characters and current password is required.' },
         { status: 400 }
       );
     }
 
-    const { currentPassword, newPassword } = result.data;
+    if (confirmPassword !== undefined && confirmPassword !== newPassword) {
+      return NextResponse.json(
+        { success: false, message: 'New passwords do not match.' },
+        { status: 400 }
+      );
+    }
 
-    // Verify current password by attempting to sign in
-    const { error: verifyError } = await supabase.auth.signInWithPassword({
-      email: user.email,
-      password: currentPassword,
+    const user = await prisma.user.findUnique({
+      where: { id: session.id },
     });
 
-    if (verifyError) {
+    if (!user) {
+      return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
+    }
+
+    const isCurrentValid = await verifyPassword(currentPassword, user.passwordHash);
+    if (!isCurrentValid) {
       return NextResponse.json(
-        { success: false, message: 'Current password verification failed. Please enter your correct current password.' },
+        { success: false, message: 'Incorrect current password. Please try again.' },
         { status: 400 }
       );
     }
 
-    // Update password in Supabase Auth
-    const { error: updateError } = await supabase.auth.updateUser({
-      password: newPassword,
+    const newPasswordHash = await hashPassword(newPassword);
+
+    await prisma.user.update({
+      where: { id: session.id },
+      data: { passwordHash: newPasswordHash },
     });
 
-    if (updateError) {
-      return NextResponse.json(
-        { success: false, message: updateError.message },
-        { status: 400 }
-      );
-    }
-
-    // Audit log
     try {
-      const adminClient = createAdminClient();
-      await adminClient.from('audit_logs').insert({
-        actor_id: user.id,
-        action: 'PASSWORD_CHANGED',
-        event_type: 'SECURITY',
-        severity: 'INFO',
-        ip_address: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
-        user_agent: req.headers.get('user-agent') || 'Browser',
-        metadata: { email: user.email },
+      await prisma.auditLog.create({
+        data: {
+          userId: session.id,
+          action: 'USER_PASSWORD_CHANGED',
+          eventType: 'SECURITY',
+          severity: 'INFO',
+          ipAddress: req.headers.get('x-forwarded-for') || '127.0.0.1',
+          userAgent: req.headers.get('user-agent') || 'Unknown',
+          details: JSON.stringify({ email: user.email }),
+        },
       });
-    } catch (e) {
-      // non-blocking
+    } catch {
+      // Non-blocking
     }
+
+    const newToken = signToken({
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role as 'USER' | 'ADMIN' | 'SUPER_ADMIN',
+    });
+    await setAuthCookie(newToken, true);
 
     return NextResponse.json({
       success: true,
-      message: 'Password updated successfully.',
+      message: 'Your password has been changed successfully.',
     });
-  } catch (err: any) {
-    console.error('Change password API error:', err);
-    return NextResponse.json(
-      { success: false, message: 'Internal Server Error' },
-      { status: 500 }
-    );
+  } catch (error) {
+    console.error('Password change error:', error);
+    return NextResponse.json({ success: false, message: 'Failed to update password' }, { status: 500 });
   }
+}
+
+export async function PATCH(req: NextRequest) {
+  return handlePasswordUpdate(req);
+}
+
+export async function PUT(req: NextRequest) {
+  return handlePasswordUpdate(req);
 }

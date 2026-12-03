@@ -1,40 +1,38 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { getSession, clearAuthCookie } from '@/lib/auth';
 
 export async function POST(req: NextRequest) {
   try {
-    const supabase = await createClient();
-    const { data: { user } } = await supabase.auth.getUser();
+    const session = await getSession();
 
-    if (user) {
+    if (session) {
       try {
-        const adminClient = createAdminClient();
-        await adminClient.from('audit_logs').insert({
-          actor_id: user.id,
-          action: 'USER_LOGOUT',
-          event_type: 'AUTH',
-          severity: 'INFO',
-          ip_address: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
-          user_agent: req.headers.get('user-agent') || 'Browser',
-          metadata: {
-            email: user.email,
+        await prisma.auditLog.create({
+          data: {
+            userId: session.id,
+            action: 'USER_LOGOUT',
+            eventType: 'AUTH',
+            severity: 'INFO',
+            status: 'SUCCESS',
+            ipAddress: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
+            userAgent: req.headers.get('user-agent') || 'Browser',
+            details: JSON.stringify({ email: session.email }),
           },
         });
-      } catch (e) {
-        // non-blocking
+      } catch {
+        // Non-blocking
       }
     }
 
-    // Sign out from Supabase and clear session cookies
-    await supabase.auth.signOut();
+    await clearAuthCookie();
 
     return NextResponse.json({
       success: true,
       message: 'Logged out successfully.',
     });
-  } catch (err: any) {
-    console.error('Supabase Logout API Error:', err);
+  } catch (error: any) {
+    console.error('Logout API Error:', error);
     return NextResponse.json(
       { success: false, message: 'Failed to process logout cleanly.' },
       { status: 500 }

@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { z } from 'zod';
-import { createClient } from '@/lib/supabase/server';
-import { createAdminClient } from '@/lib/supabase/admin';
+import prisma from '@/lib/prisma';
+import { sendPasswordResetEmail } from '@/lib/email';
 
 const forgotPasswordSchema = z.object({
   email: z.string().email('Please enter a valid email address'),
@@ -19,45 +20,69 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const { email } = result.data;
-    const cleanEmail = email.trim().toLowerCase();
-
-    const supabase = await createClient();
-
-    // Determine application origin for secure recovery callback redirect
-    const origin = req.headers.get('origin') || process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
-    const redirectTo = `${origin}/reset-password`;
-
-    // Trigger Supabase Auth password recovery workflow (PKCE & secure link)
-    const { error: resetError } = await supabase.auth.resetPasswordForEmail(cleanEmail, {
-      redirectTo,
+    const cleanEmail = result.data.email.trim().toLowerCase();
+    const user = await prisma.user.findUnique({
+      where: { email: cleanEmail },
     });
 
-    if (resetError) {
-      console.warn('Supabase resetPasswordForEmail notice:', resetError.message);
-    }
-
-    // Security practice: Always return generic success to prevent email enumeration
-    try {
-      const adminClient = createAdminClient();
-      await adminClient.from('audit_logs').insert({
-        action: 'PASSWORD_RESET_REQUESTED',
-        event_type: 'AUTH',
-        severity: 'INFO',
-        ip_address: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
-        user_agent: req.headers.get('user-agent') || 'Browser',
-        metadata: { email: cleanEmail },
-      });
-    } catch (e) {
-      // non-blocking
-    }
-
-    return NextResponse.json({
+    const neutralResponse = {
       success: true,
       message: 'If an account exists with this email address, a password reset link has been dispatched.',
+    };
+
+    if (!user) {
+      return NextResponse.json(neutralResponse);
+    }
+
+    // Invalidate existing unused tokens for this user
+    await prisma.passwordResetToken.deleteMany({
+      where: { userId: user.id, usedAt: null },
     });
-  } catch (err: any) {
-    console.error('Forgot password API Error:', err);
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+
+    await prisma.passwordResetToken.create({
+      data: {
+        userId: user.id,
+        tokenHash,
+        expiresAt,
+      },
+    });
+
+    const appBaseUrl =
+      req.headers.get('origin') ||
+      process.env.NEXT_PUBLIC_APP_URL ||
+      process.env.NEXTAUTH_URL ||
+      'http://localhost:3000';
+    const resetLink = `${appBaseUrl.replace(/\/$/, '')}/reset-password?token=${rawToken}`;
+
+    await sendPasswordResetEmail({
+      toEmail: user.email,
+      userName: user.name,
+      resetLink,
+    });
+
+    try {
+      await prisma.auditLog.create({
+        data: {
+          userId: user.id,
+          action: 'PASSWORD_RESET_REQUESTED',
+          eventType: 'SECURITY',
+          severity: 'INFO',
+          ipAddress: req.headers.get('x-forwarded-for') || req.headers.get('x-real-ip') || '127.0.0.1',
+          userAgent: req.headers.get('user-agent') || 'Browser',
+          details: JSON.stringify({ email: user.email }),
+        },
+      });
+    } catch {
+      // Non-blocking
+    }
+
+    return NextResponse.json(neutralResponse);
+  } catch (error: any) {
+    console.error('Forgot password API Error:', error);
     return NextResponse.json(
       { success: false, message: 'An unexpected error occurred while initiating password reset.' },
       { status: 500 }
